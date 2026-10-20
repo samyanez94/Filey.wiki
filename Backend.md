@@ -1,8 +1,8 @@
 # Backend
 
-Filey uses Supabase Auth, Postgres, private Storage, and Deno Edge Functions for a shared file-browser demo. Every installation signs in to one dedicated demo account. The API manages folders and file metadata; file bytes travel directly between the client and Storage through signed URLs.
+Filey uses Supabase Postgres, private Storage, and Deno Edge Functions for a shared file-browser demo. Every installation sends a shared API key; the backend selects the existing demo owner with `DEMO_USER_ID`. The API manages folders and file metadata; file bytes travel directly between the client and Storage through signed URLs.
 
-Run commands from the Filey repository root. As of October 20, 2026, commit [`045967e`](https://github.com/samyanez94/Filey/commit/045967e38583e5e573119f28206b0132885b3ed0) is pushed and deployed to the dedicated [Filey Supabase project](https://supabase.com/dashboard/project/bgcdtyjffxtcrciyfewp) in `us-east-1`. Local and hosted backend checks passed; iOS device integration remains unverified.
+Run commands from the Filey repository root. As of October 20, 2026, the backend is deployed to the dedicated [Filey Supabase project](https://supabase.com/dashboard/project/bgcdtyjffxtcrciyfewp) in `us-east-1`. Local and hosted backend checks passed; iOS device integration remains unverified.
 
 ## Hosted environment
 
@@ -12,16 +12,16 @@ Run commands from the Filey repository root. As of October 20, 2026, commit [`04
 | Supabase origin | `https://bgcdtyjffxtcrciyfewp.supabase.co` |
 | Application API | `https://bgcdtyjffxtcrciyfewp.supabase.co/functions/v1/api/v1` |
 | Functions | `api`, `cleanup-uploads` |
-| Database migrations | `202610200001` through `202610200004` |
+| Database migrations | `202610200001` through `202610200005` |
 | Cleanup schedule | `filey-cleanup`, hourly at minute 0 (UTC) |
 
-The demo account and nested sample folders, PNG, and PDF are provisioned. Public signup is disabled; email/password sign-in and session refresh are enabled. The bucket enforces the API's 20,000,000-byte file limit. Deployment credentials are kept in the repository's Git-ignored `.env.hosted` and `.env.hosted-functions` files on the development machine; never publish their contents or include server credentials in the iOS target.
+The demo account and nested sample folders, PNG, and PDF are provisioned. Public signup is disabled. Clients do not sign in or refresh sessions. The bucket enforces the API's 20,000,000-byte file limit. Deployment credentials are kept in the repository's Git-ignored `.env.hosted` and `.env.hosted-functions` files on the development machine; never publish their contents or include server credentials in the iOS target.
 
 ## Design and storage
 
 | Component | Purpose |
 | --- | --- |
-| Supabase Auth | Demo account sign-in, access tokens, and session refresh |
+| Existing Auth user record | Stable database owner only; no client sign-in |
 | `api` Edge Function | Versioned HTTP routes, authorization, validation, and upload coordination |
 | `folders` | Owner, parent folder, display name, and creation time |
 | `files` | File metadata, immutable Storage key, upload state, and cleanup timestamps |
@@ -32,34 +32,24 @@ The demo account and nested sample folders, PNG, and PDF are provisioned. Public
 
 A null `parent_id` represents the root. Parent relationships enforce matching ownership. Display names can repeat; UUIDs identify resources. Storage keys use `owner_id/file_id/original`, so names and folder hierarchy are independent of byte storage.
 
-Application tables have row-level security enabled. Authenticated users can read their own folders and ready files; direct client writes are revoked. The API uses the caller's identity for ordinary reads and server-only database functions for mutations. The private Storage bucket has no broad client read/write policies. Signed URLs grant access to individual objects.
+Application tables have row-level security enabled and direct `anon`/`authenticated` access revoked. The API uses the server credential and explicitly scopes reads and mutations to `DEMO_USER_ID`. Listings and public file reads return only ready files. `list_demo_items` is service-role-only. The private Storage bucket has no broad client policies; signed URLs grant access to individual objects.
 
-The source is organized under `supabase/functions/api`, `supabase/functions/_shared`, `supabase/functions/cleanup-uploads`, and `supabase/migrations`. The full HTTP schema is in [`docs/openapi.yaml`](https://github.com/samyanez94/Filey/blob/main/docs/openapi.yaml). This wiki is the backend setup and design reference.
+The source is organized under `supabase/functions/api`, `supabase/functions/_shared`, `supabase/functions/cleanup-uploads`, and `supabase/migrations`. The full HTTP schema is in `docs/openapi.yaml` in the local Filey checkout. The shared-key source and client-plan changes are currently local and awaiting a repository commit/push; the [GitHub copy](https://github.com/samyanez94/Filey/blob/main/docs/openapi.yaml) may still describe the previous session contract. This wiki is the backend setup and design reference.
 
-## Authentication
+## Shared API key
 
-Filey uses a real Supabase user session. The intended iOS flow restores a saved session or signs in to the configured demo account without presenting a login screen. All installations share that account's remote content.
-
-Supabase provides these endpoints relative to the project origin:
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `POST` | `/auth/v1/token?grant_type=password` | Sign in with the demo email and password |
-| `POST` | `/auth/v1/token?grant_type=refresh_token` | Refresh an existing session |
-
-Use the Supabase client SDK for session persistence and refresh. The application API verifies the access token through Supabase Auth and checks that the returned user ID matches `DEMO_USER_ID`. Public signup is disabled. Requests cannot choose their own owner ID.
-
-Application requests use:
+Filey follows Chirpy's shared-demo approach. Configure a random key of at least 32 characters as backend `FILEY_API_KEY` and app `FileyAPIKey`. Generate it with `openssl rand -hex 32`. Every application request includes:
 
 ```http
-Authorization: Bearer <user-access-token>
-apikey: <publishable-or-local-anon-key>
+X-Filey-API-Key: <shared-demo-key>
 Content-Type: application/json
 ```
 
-The publishable key identifies the project; it does not replace the user's access token. Keep the server secret/service-role key and cleanup credential out of the app. Demo credentials distributed with an app are extractable, so this shared account is intended for disposable sample content.
+No Supabase publishable key, bearer token, SDK, email/password, session restoration, or token refresh is needed by the iOS client. Missing or incorrect keys return 401 `unauthenticated`. The key grants access to the shared demo, not a personal account; embedded app credentials are extractable. Keep the Supabase service-role key and cleanup secret server-only. Do not send the Filey key with signed Storage transfers.
 
-Both Edge Functions set `verify_jwt = false` in Supabase configuration because authentication is handled explicitly: `api` validates the user session, while `cleanup-uploads` requires a separate server-only secret. Neither permits anonymous operations. Filey does not expose a public health endpoint or use Chirpy's personal API-key scheme.
+To rotate the key, replace `FILEY_API_KEY` in the private tooling/function env files, run `supabase secrets set --env-file .env.hosted-functions --project-ref bgcdtyjffxtcrciyfewp`, and update/rebuild the app. Old keys stop working; previously issued signed Storage URLs retain their own expiry. Restart the local runner after changing its key.
+
+Both functions use `verify_jwt = false`: `api` validates `X-Filey-API-Key`, while `cleanup-uploads` requires a separate server-only bearer secret. A user JWT alone no longer grants application access. The existing Auth user is retained only to preserve database foreign keys and existing files. New owner provisioning generates a random unused password; clients never receive it.
 
 ## Run the backend locally
 
@@ -77,15 +67,15 @@ Copy the appropriate local keys from `supabase status` into `.env.local`. Do not
 | --- | --- |
 | `SUPABASE_URL` | `http://127.0.0.1:56321` |
 | `PUBLIC_SUPABASE_URL` | Same host-accessible origin, used in signed URLs |
-| `SUPABASE_ANON_KEY` | Local anon key or publishable key |
+| `SUPABASE_ANON_KEY` | Integration tests only, for direct-access rejection checks |
 | `SUPABASE_SERVICE_ROLE_KEY` | Server-only local service-role key or secret key |
-| `DEMO_EMAIL` | Email for the dedicated demo account |
-| `DEMO_PASSWORD` | Demo password, at least 12 characters |
+| `DEMO_EMAIL` | Operator-only owner provisioning lookup |
+| `FILEY_API_KEY` | Shared demo key, at least 32 random characters |
 | `DEMO_USER_ID` | Account UUID printed by the provisioning command below |
 | `CLEANUP_SECRET` | Random server-only credential of at least 32 characters |
 | `FUNCTIONS_ORIGIN` | Omit normally; set only for the local Deno fallback |
 
-Generate a cleanup credential with `openssl rand -hex 32`. Never paste real credentials into the wiki or commit them.
+Generate independent API and cleanup credentials with `openssl rand -hex 32`. Never paste real credentials into the wiki or commit them.
 
 Provision the account:
 
@@ -274,8 +264,7 @@ API errors include an `X-Request-ID` header and this body:
 | Status | Codes or meaning |
 | --- | --- |
 | 400 | `invalid_request`, `invalid_name`, `invalid_cursor` |
-| 401 | `unauthenticated` — missing or invalid session |
-| 403 | `forbidden` — valid user outside the configured demo account |
+| 401 | `unauthenticated` — missing or invalid shared API key |
 | 404 | `not_found` — unavailable resource or unmatched route/method |
 | 409 | `idempotency_conflict`, `upload_conflict`, `upload_incomplete`, `already_completed`, `upload_cancelled`, `upload_expired` |
 | 413 | `file_too_large`, `request_too_large` |
@@ -285,23 +274,21 @@ API errors include an `X-Request-ID` header and this body:
 | 500 | `internal_error` |
 | 503 | `temporarily_unavailable` |
 
-Resources outside the caller's ownership return 404. Recover the session once after a 401; use bounded backoff for transient failures. Gateway responses and direct Storage errors may differ from this JSON envelope. The MVP does not implement a custom per-user upload quota; 429 reflects upstream throttling.
+Resources outside the configured demo owner's scope return 404. On 401, check the configured API key; there is no session to refresh. Use bounded backoff for transient failures. Gateway responses and direct Storage errors may differ from this JSON envelope. The MVP does not implement a custom per-user upload quota; 429 reflects upstream throttling.
 
 ## Try the API
 
-Set `FILEY_ACCESS_TOKEN` to a current demo-user access token and `SUPABASE_ANON_KEY` to the project publishable/local anon key. Do not use the service-role key. These examples need `curl` and `uuidgen`:
+Set `FILEY_API_KEY` to the shared demo key. Do not use the service-role key. These examples need `curl` and `uuidgen`:
 
 ```sh
 FILEY_API=http://127.0.0.1:56321/functions/v1/api/v1
 # Use port 56325 above for the local Deno fallback.
 
 curl --fail-with-body "$FILEY_API/items?limit=50" \
-  -H "apikey: $SUPABASE_ANON_KEY" \
-  -H "Authorization: Bearer $FILEY_ACCESS_TOKEN"
+  -H "X-Filey-API-Key: $FILEY_API_KEY"
 
 curl --fail-with-body -X POST "$FILEY_API/folders" \
-  -H "apikey: $SUPABASE_ANON_KEY" \
-  -H "Authorization: Bearer $FILEY_ACCESS_TOKEN" \
+  -H "X-Filey-API-Key: $FILEY_API_KEY" \
   -H 'Content-Type: application/json' \
   -H "Idempotency-Key: $(uuidgen)" \
   -d '{"parent_id":null,"name":"Interview Notes"}'
@@ -350,13 +337,13 @@ docker exec -i supabase_db_Filey psql -U postgres -d postgres \
 
 Integration tests require the configured demo account and a running local backend. They reject non-local targets, create isolated fixtures, and remove those fixtures afterward. SQL assertions run inside a transaction and roll back.
 
-Local verification passed **nine unit tests**, **ten integration scenarios**, database assertions, type checking, and lint. Scenarios cover authentication, permission bypass attempts, duplicate-name pagination, idempotency, signed uploads without overwrite, completion recovery (including begin retries after bytes arrived), validation, cancellation races, and late-upload cleanup. Database assertions also verify cleanup leases allow subsequent batches to progress. Repeated seeding succeeded, and a cleanup invocation from Postgres returned HTTP 200. Local handler integration used the Deno fallback.
+Local verification passed **ten unit tests**, **ten integration scenarios**, database assertions, type checking, and lint. Scenarios cover authentication, permission bypass attempts, duplicate-name pagination, idempotency, signed uploads without overwrite, completion recovery (including begin retries after bytes arrived), validation, cancellation races, and late-upload cleanup. Database assertions also verify cleanup leases allow subsequent batches to progress. Repeated seeding succeeded, and a cleanup invocation from Postgres returned HTTP 200. Local handler integration used the Deno fallback.
 
-Hosted Edge Runtime verification on October 20, 2026 passed demo sign-in and refresh, blocked public signup and anonymous API access, nested folder browsing and cursor pagination, signed PNG/PDF upload and completion, signed downloads with byte-count and file-signature checks, completion replay, pending-file invisibility, incomplete-upload rejection, cancellation, and direct-write rejection. Cleanup accepted its server credential and rejected anonymous callers. Database assertions passed transactionally. The installed cron command was executed from Postgres and returned HTTP 200 with zero cleanup failures. iOS preview rendering and device integration remain unverified.
+Hosted Edge Runtime verification on October 20, 2026 passed shared-key authorization and rejected missing/invalid keys and bearer-only access, nested folder browsing and cursor pagination, signed PNG/PDF upload and completion, signed downloads with byte-count and file-signature checks, completion replay, pending-file invisibility, incomplete-upload rejection, cancellation, and direct-write rejection. Cleanup accepted its server credential and rejected anonymous callers. Database assertions passed transactionally. The installed cron command was executed from Postgres and returned HTTP 200 with zero cleanup failures. iOS preview rendering and device integration remain unverified.
 
 ## Deploy the backend
 
-Use a dedicated Supabase development project. Disable public signup in its Auth settings and enable the email/password provider; local config does not automatically update hosted Auth settings. Use a one-hour JWT expiry, refresh-token rotation, and a minimum password length of 12 characters.
+Use a dedicated Supabase development project and keep public signup disabled. Client session settings are not part of the Filey API contract.
 
 CLI 2.115.0 applied API and Auth settings with `supabase config push`, but its Storage update failed with a paid vector-bucket feature error. The hosted deployment instead applied only `{"fileSizeLimit":20971520}` using [PATCH project Storage config](https://supabase.com/docs/reference/api/v1-update-storage-config). This global ceiling is slightly above the bucket/API limit of 20,000,000 bytes. No paid Storage features are required.
 
@@ -366,9 +353,9 @@ supabase link --project-ref YOUR_PROJECT_REF
 supabase db push
 ```
 
-Prepare a private deployment-tooling env file with that project's URL and keys plus the demo credentials. Provision the demo account with `scripts/seed-demo.ts --account`, and record its UUID.
+Prepare a private deployment-tooling env file with that project's URL, server key, shared `FILEY_API_KEY`, and operator-only `DEMO_EMAIL`. Provision the owner record with `scripts/seed-demo.ts --account`, and record its UUID.
 
-Prepare a separate private Edge Function secrets file containing only `DEMO_USER_ID`, `CLEANUP_SECRET`, and `PUBLIC_SUPABASE_URL` for the hosted project. Supabase supplies its reserved URL and key variables inside the functions; do not upload local `SUPABASE_*` values or the local `FUNCTIONS_ORIGIN` override.
+Prepare a separate private Edge Function secrets file containing only `DEMO_USER_ID`, `FILEY_API_KEY`, `CLEANUP_SECRET`, and `PUBLIC_SUPABASE_URL` for the hosted project. Supabase supplies its reserved URL and key variables inside the functions; do not upload local `SUPABASE_*` values or the local `FUNCTIONS_ORIGIN` override.
 
 ```sh
 supabase secrets set --env-file path/to/hosted-function-secrets.env
@@ -382,8 +369,12 @@ deno run --env-file=path/to/hosted-tooling.env --allow-env --allow-net scripts/s
 deno run --env-file=path/to/hosted-tooling.env --allow-env --allow-net scripts/configure-cleanup.ts
 ```
 
-Verify demo sign-in, upload and preview/download of a photo and PDF, and the cleanup HTTP result. Automated integration tests intentionally accept local targets only.
+Verify shared-key access, upload and preview/download of a photo and PDF, and the cleanup HTTP result. Automated integration tests intentionally accept local targets only.
 
 ## MVP boundaries
 
 The backend supports one shared account, nested folders, folder creation, photo/PDF uploads, and signed downloads. Sharing, multiple-user UI, rename/move, remote deletion, search, batch import, resumable uploads, and offline synchronization are outside this version. Offline access and transfer progress remain client responsibilities.
+
+### Upgrade from session authentication
+
+Apply migration `202610200005_shared_api_key.sql`, configure `FILEY_API_KEY`, and deploy the functions together during a quiet window. The migration preserves all content, revokes direct table reads and the old client listing RPC, and adds a service-only listing with explicit owner filtering. Old bearer-only clients receive 401 after deployment. Existing demo owner IDs and Storage paths remain unchanged. No data reset is required.
