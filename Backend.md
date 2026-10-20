@@ -2,7 +2,7 @@
 
 Filey uses Supabase Auth, Postgres, private Storage, and Deno Edge Functions for a shared file-browser demo. Every installation signs in to one dedicated demo account. The API manages folders and file metadata; file bytes travel directly between the client and Storage through signed URLs.
 
-Run commands from the Filey repository root. The implementation has been verified locally. As of October 20, 2026, the backend implementation is committed locally as `045967e` but has not been pushed to the application repository; these commands require that implementation. Hosted deployment and iOS integration remain outstanding.
+Run commands from the Filey repository root. The implementation has been verified locally. As of October 20, 2026, the backend implementation is available in the application repository at commit [`045967e`](https://github.com/samyanez94/Filey/commit/045967e38583e5e573119f28206b0132885b3ed0). Hosted deployment and iOS integration remain outstanding.
 
 ## Design and storage
 
@@ -21,7 +21,7 @@ A null `parent_id` represents the root. Parent relationships enforce matching ow
 
 Application tables have row-level security enabled. Authenticated users can read their own folders and ready files; direct client writes are revoked. The API uses the caller's identity for ordinary reads and server-only database functions for mutations. The private Storage bucket has no broad client read/write policies. Signed URLs grant access to individual objects.
 
-The source is organized under `supabase/functions/api`, `supabase/functions/_shared`, `supabase/functions/cleanup-uploads`, and `supabase/migrations`. The full HTTP schema is in `docs/openapi.yaml`. This wiki is the backend setup and design reference.
+The source is organized under `supabase/functions/api`, `supabase/functions/_shared`, `supabase/functions/cleanup-uploads`, and `supabase/migrations`. The full HTTP schema is in [`docs/openapi.yaml`](https://github.com/samyanez94/Filey/blob/main/docs/openapi.yaml). This wiki is the backend setup and design reference.
 
 ## Authentication
 
