@@ -2,7 +2,20 @@
 
 Filey uses Supabase Auth, Postgres, private Storage, and Deno Edge Functions for a shared file-browser demo. Every installation signs in to one dedicated demo account. The API manages folders and file metadata; file bytes travel directly between the client and Storage through signed URLs.
 
-Run commands from the Filey repository root. The implementation has been verified locally. As of October 20, 2026, the backend implementation is available in the application repository at commit [`045967e`](https://github.com/samyanez94/Filey/commit/045967e38583e5e573119f28206b0132885b3ed0). Hosted deployment and iOS integration remain outstanding.
+Run commands from the Filey repository root. As of October 20, 2026, commit [`045967e`](https://github.com/samyanez94/Filey/commit/045967e38583e5e573119f28206b0132885b3ed0) is pushed and deployed to the dedicated [Filey Supabase project](https://supabase.com/dashboard/project/bgcdtyjffxtcrciyfewp) in `us-east-1`. Local and hosted backend checks passed; iOS device integration remains unverified.
+
+## Hosted environment
+
+| Setting | Value |
+| --- | --- |
+| Project reference | `bgcdtyjffxtcrciyfewp` |
+| Supabase origin | `https://bgcdtyjffxtcrciyfewp.supabase.co` |
+| Application API | `https://bgcdtyjffxtcrciyfewp.supabase.co/functions/v1/api/v1` |
+| Functions | `api`, `cleanup-uploads` |
+| Database migrations | `202610200001` through `202610200004` |
+| Cleanup schedule | `filey-cleanup`, hourly at minute 0 (UTC) |
+
+The demo account and nested sample folders, PNG, and PDF are provisioned. Public signup is disabled; email/password sign-in and session refresh are enabled. The bucket enforces the API's 20,000,000-byte file limit. Deployment credentials are kept in the repository's Git-ignored `.env.hosted` and `.env.hosted-functions` files on the development machine; never publish their contents or include server credentials in the iOS target.
 
 ## Design and storage
 
@@ -337,11 +350,15 @@ docker exec -i supabase_db_Filey psql -U postgres -d postgres \
 
 Integration tests require the configured demo account and a running local backend. They reject non-local targets, create isolated fixtures, and remove those fixtures afterward. SQL assertions run inside a transaction and roll back.
 
-Local verification passed **nine unit tests**, **ten integration scenarios**, database assertions, type checking, and lint. Scenarios cover authentication, permission bypass attempts, duplicate-name pagination, idempotency, signed uploads without overwrite, completion recovery (including begin retries after bytes arrived), validation, cancellation races, and late-upload cleanup. Database assertions also verify cleanup leases allow subsequent batches to progress. Repeated seeding succeeded, and a cleanup invocation from Postgres returned HTTP 200. Handler integration used the Deno fallback; hosted Edge Runtime and iOS device integration have not been verified.
+Local verification passed **nine unit tests**, **ten integration scenarios**, database assertions, type checking, and lint. Scenarios cover authentication, permission bypass attempts, duplicate-name pagination, idempotency, signed uploads without overwrite, completion recovery (including begin retries after bytes arrived), validation, cancellation races, and late-upload cleanup. Database assertions also verify cleanup leases allow subsequent batches to progress. Repeated seeding succeeded, and a cleanup invocation from Postgres returned HTTP 200. Local handler integration used the Deno fallback.
+
+Hosted Edge Runtime verification on October 20, 2026 passed demo sign-in and refresh, blocked public signup and anonymous API access, nested folder browsing and cursor pagination, signed PNG/PDF upload and completion, signed downloads with byte-count and file-signature checks, completion replay, pending-file invisibility, incomplete-upload rejection, cancellation, and direct-write rejection. Cleanup accepted its server credential and rejected anonymous callers. Database assertions passed transactionally. The installed cron command was executed from Postgres and returned HTTP 200 with zero cleanup failures. iOS preview rendering and device integration remain unverified.
 
 ## Deploy the backend
 
-Use a dedicated Supabase development project. Disable public signup in its Auth settings; local config does not automatically update hosted Auth settings.
+Use a dedicated Supabase development project. Disable public signup in its Auth settings and enable the email/password provider; local config does not automatically update hosted Auth settings. Use a one-hour JWT expiry, refresh-token rotation, and a minimum password length of 12 characters.
+
+CLI 2.115.0 applied API and Auth settings with `supabase config push`, but its Storage update failed with a paid vector-bucket feature error. The hosted deployment instead applied only `{"fileSizeLimit":20971520}` using [PATCH project Storage config](https://supabase.com/docs/reference/api/v1-update-storage-config). This global ceiling is slightly above the bucket/API limit of 20,000,000 bytes. No paid Storage features are required.
 
 ```sh
 supabase login
@@ -355,8 +372,7 @@ Prepare a separate private Edge Function secrets file containing only `DEMO_USER
 
 ```sh
 supabase secrets set --env-file path/to/hosted-function-secrets.env
-supabase functions deploy api
-supabase functions deploy cleanup-uploads
+supabase functions deploy api cleanup-uploads --use-api
 ```
 
 Apply migrations before deploying. With the hosted tooling env file, seed through the API and configure the cleanup schedule:
