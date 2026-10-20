@@ -1,0 +1,373 @@
+# Backend
+
+Filey uses Supabase Auth, Postgres, private Storage, and Deno Edge Functions for a shared file-browser demo. Every installation signs in to one dedicated demo account. The API manages folders and file metadata; file bytes travel directly between the client and Storage through signed URLs.
+
+Run commands from the Filey repository root. The implementation has been verified locally. As of October 20, 2026, its backend files are in the local working tree and have not yet been committed or pushed to the application repository; these commands require that implementation. Hosted deployment and iOS integration remain outstanding.
+
+## Design and storage
+
+| Component | Purpose |
+| --- | --- |
+| Supabase Auth | Demo account sign-in, access tokens, and session refresh |
+| `api` Edge Function | Versioned HTTP routes, authorization, validation, and upload coordination |
+| `folders` | Owner, parent folder, display name, and creation time |
+| `files` | File metadata, immutable Storage key, upload state, and cleanup timestamps |
+| `idempotency_requests` | Folder-creation payloads and resource IDs for safe retries |
+| Private `files` bucket | Original photo and PDF bytes |
+| `cleanup-uploads` Edge Function | Removes objects belonging to cancelled or expired uploads |
+| `filey-cleanup` cron job | Invokes cleanup hourly using a credential stored in Vault |
+
+A null `parent_id` represents the root. Parent relationships enforce matching ownership. Display names can repeat; UUIDs identify resources. Storage keys use `owner_id/file_id/original`, so names and folder hierarchy are independent of byte storage.
+
+Application tables have row-level security enabled. Authenticated users can read their own folders and ready files; direct client writes are revoked. The API uses the caller's identity for ordinary reads and server-only database functions for mutations. The private Storage bucket has no broad client read/write policies. Signed URLs grant access to individual objects.
+
+The source is organized under `supabase/functions/api`, `supabase/functions/_shared`, `supabase/functions/cleanup-uploads`, and `supabase/migrations`. The full HTTP schema is in `docs/openapi.yaml`; the design plan is in `docs/supabase-backend-plan.md`.
+
+## Authentication
+
+Filey uses a real Supabase user session. The intended iOS flow restores a saved session or signs in to the configured demo account without presenting a login screen. All installations share that account's remote content.
+
+Supabase provides these endpoints relative to the project origin:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/auth/v1/token?grant_type=password` | Sign in with the demo email and password |
+| `POST` | `/auth/v1/token?grant_type=refresh_token` | Refresh an existing session |
+
+Use the Supabase client SDK for session persistence and refresh. The application API verifies the access token through Supabase Auth and checks that the returned user ID matches `DEMO_USER_ID`. Public signup is disabled. Requests cannot choose their own owner ID.
+
+Application requests use:
+
+```http
+Authorization: Bearer <user-access-token>
+apikey: <publishable-or-local-anon-key>
+Content-Type: application/json
+```
+
+The publishable key identifies the project; it does not replace the user's access token. Keep the server secret/service-role key and cleanup credential out of the app. Demo credentials distributed with an app are extractable, so this shared account is intended for disposable sample content.
+
+Both Edge Functions set `verify_jwt = false` in Supabase configuration because authentication is handled explicitly: `api` validates the user session, while `cleanup-uploads` requires a separate server-only secret. Neither permits anonymous operations. Filey does not expose a public health endpoint or use Chirpy's personal API-key scheme.
+
+## Run the backend locally
+
+You need Docker Desktop, Supabase CLI, and Deno 2. Development was verified with CLI **2.115.0** and Deno **2.9.5**. The handlers use Fetch APIs without third-party runtime dependencies.
+
+```sh
+supabase start
+cp .env.example .env.local
+supabase status -o env
+```
+
+Copy the appropriate local keys from `supabase status` into `.env.local`. Do not overwrite an existing configured env file. The file is Git-ignored.
+
+| Variable | Local value or purpose |
+| --- | --- |
+| `SUPABASE_URL` | `http://127.0.0.1:56321` |
+| `PUBLIC_SUPABASE_URL` | Same host-accessible origin, used in signed URLs |
+| `SUPABASE_ANON_KEY` | Local anon key or publishable key |
+| `SUPABASE_SERVICE_ROLE_KEY` | Server-only local service-role key or secret key |
+| `DEMO_EMAIL` | Email for the dedicated demo account |
+| `DEMO_PASSWORD` | Demo password, at least 12 characters |
+| `DEMO_USER_ID` | Account UUID printed by the provisioning command below |
+| `CLEANUP_SECRET` | Random server-only credential of at least 32 characters |
+| `FUNCTIONS_ORIGIN` | Omit normally; set only for the local Deno fallback |
+
+Generate a cleanup credential with `openssl rand -hex 32`. Never paste real credentials into the wiki or commit them.
+
+Provision the account:
+
+```sh
+deno run --env-file=.env.local --allow-env --allow-net scripts/seed-demo.ts --account
+```
+
+Copy the printed UUID into `DEMO_USER_ID`, then serve the functions in another terminal:
+
+```sh
+supabase functions serve --env-file .env.local
+```
+
+The CLI supplies its own internal `SUPABASE_*` values. Warnings about skipping those names from the env file are expected. `PUBLIC_SUPABASE_URL` keeps signed URLs accessible to the host client.
+
+Seed sample content:
+
+```sh
+deno task seed
+```
+
+The seed creates two nested folders, a PNG, and a one-page PDF through the application API. Repeating it reuses the seeded resources. The local API origin is port **56321**, Postgres is **56322**, and Studio is **56323** when enabled.
+
+For existing local databases, apply new migrations with `supabase migration up --local`. `supabase db reset` destroys local database data; it also requires re-provisioning the demo account and updating its configured UUID. Sample file seeding is an explicit script, not an automatic `db reset` step.
+
+### Edge Runtime fallback
+
+The installed CLI encountered `Module not found "file:///root/index.ts"` while starting its Edge Runtime. The same handlers can run in a host Deno process against real local Supabase services:
+
+```sh
+supabase start --exclude edge-runtime,studio,postgres-meta,realtime,imgproxy
+deno run --env-file=.env.local --allow-env --allow-net scripts/serve-local.ts
+```
+
+Set `FUNCTIONS_ORIGIN=http://127.0.0.1:56325` in `.env.local` for seeding and integration tests. Application endpoints then use port **56325**; Auth and Storage remain on **56321**. The fallback has no hot reload, and this reduced stack does not start Studio. Remove the override when returning to the standard Edge Runtime.
+
+## API reference
+
+Paths below are relative to:
+
+```text
+Local:   http://127.0.0.1:56321/functions/v1/api/v1
+Hosted:  https://<project-ref>.supabase.co/functions/v1/api/v1
+Fallback:http://127.0.0.1:56325/functions/v1/api/v1
+```
+
+| Method | Path | Result |
+| --- | --- | --- |
+| `GET` | `/items` | Page of folders and ready files |
+| `POST` | `/folders` | Created folder; **201**, or **200** on replay |
+| `GET` | `/folders/{folderID}` | Folder metadata |
+| `GET` | `/files/{fileID}` | Ready file metadata |
+| `PUT` | `/uploads/{fileID}` | Begin or recover an upload; **201** or **200** |
+| `GET` | `/uploads/{fileID}` | Upload state and expected metadata |
+| `POST` | `/uploads/{fileID}/complete` | Verify and publish a file; **200** |
+| `DELETE` | `/uploads/{fileID}` | Cancel an incomplete upload; **204**, empty body |
+| `POST` | `/files/{fileID}/download-url` | Temporary signed download URL |
+
+IDs are UUIDs. Timestamps are ISO 8601 UTC strings. JSON input rejects unknown fields and is limited to 8 KiB. File bytes are sent separately to Storage.
+
+### Browse and pagination
+
+`GET /items` lists root contents. Supply `parent_id=<folderUUID>` for a folder, with optional `limit` and `cursor`. The default limit is **50**, with a range of **1–100**.
+
+```json
+{
+  "items": [
+    {
+      "id": "10000000-0000-4000-8000-000000000010",
+      "kind": "folder",
+      "parent_id": null,
+      "name": "Interview Notes",
+      "created_at": "2026-10-20T14:00:00Z"
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+Folders contain `id`, `kind`, `parent_id`, `name`, and `created_at`. Files add `content_type` and `byte_count`. Only ready files appear in browsing and file-metadata responses.
+
+Order is folders first, then lowercase name, then UUID. Send the opaque `next_cursor` unchanged with the same parent. Null marks the end. Pagination is not a snapshot: new items inserted before the current position appear after refreshing from the first page.
+
+### Create a folder
+
+Send an `Idempotency-Key` UUID header and JSON:
+
+```json
+{ "parent_id": null, "name": "Interview Notes" }
+```
+
+Names are trimmed and must contain **1–255 Unicode code points**. Slashes, backslashes, control characters, `.` and `..` are rejected. Omitted or null `parent_id` means root. Duplicate names are allowed.
+
+Reusing the same key and normalized payload returns the original folder. Reusing the key with different inputs returns **409 `idempotency_conflict`**. Concurrent retries create one folder.
+
+### Upload a file
+
+Accepted MIME types are `image/jpeg`, `image/png`, `image/heic`, `image/heif`, and `application/pdf`. Files must contain **1–20,000,000 bytes**. Standard foreground uploads restart from the beginning after interruption; resumable uploads are outside the MVP.
+
+**1. Prepare the upload.** Generate and persist a file UUID on the client, then send `PUT /uploads/{fileID}`:
+
+```json
+{
+  "parent_id": null,
+  "name": "Resume.pdf",
+  "content_type": "application/pdf",
+  "byte_count": 245760
+}
+```
+
+The response includes `file_id`, `status`, expected metadata, and an `upload_target` when pending:
+
+```json
+{
+  "url": "<signed-storage-url>",
+  "method": "PUT",
+  "headers": {
+    "Content-Type": "application/pdf",
+    "x-upsert": "false",
+    "Cache-Control": "max-age=3600"
+  },
+  "body_encoding": "raw",
+  "expires_at": "<provider-expiry>"
+}
+```
+
+**2. Transfer the bytes.** Send the raw local file body to the target URL using its returned method and headers. Do not Base64-encode it or embed it in JSON. The signed URL grants access to that Storage object; no privileged key is sent by the client. Overwriting is disabled.
+
+**3. Complete the upload.** Call `POST /uploads/{fileID}/complete` without a body. The server checks object existence, byte count, and MIME metadata before marking it ready and returning the file record. Only then should the client show upload success.
+
+MIME validation checks Storage metadata, not file contents or malware. Native preview parsers still need to handle corrupt or unsupported content.
+
+### Upload state and retry behavior
+
+Backend states are `pending`, `ready`, `cancelled`, and `expired`. Client progress states such as queued or transferring are device-owned.
+
+| Situation | Behavior |
+| --- | --- |
+| Begin response is lost | Repeat PUT with the same file UUID and metadata |
+| Same UUID, different metadata | **409 `upload_conflict`** |
+| Storage response is lost or says the object already exists | Attempt complete before uploading again |
+| Object is not available at completion | **409 `upload_incomplete`**, retryable |
+| Bytes are present but completion fails transiently | Retry complete without reuploading |
+| Completion response is lost | Inspect upload status or repeat complete |
+| Upload is already ready | Begin returns its file without a new target; repeated complete returns the same file |
+| Signed target expires | Repeat begin for a fresh target if still pending |
+| Size or MIME metadata differs | **422 `upload_validation_failed`**; upload is cancelled and scheduled for cleanup |
+| User cancels | Stop the local transfer, then DELETE the upload; repeated cancellation succeeds |
+| Completion wins a cancellation race | Cancellation returns **409 `already_completed`** |
+| Upload was cancelled or expired | It cannot restart under the same UUID; create a new upload ID |
+
+Postgres serializes completion, cancellation, and expiry transitions. Database metadata and Storage bytes are not one transaction; pending records and idempotent finalization handle that boundary.
+
+### Preview and download
+
+`POST /files/{fileID}/download-url` has no body and returns:
+
+```json
+{
+  "url": "<signed-storage-url>",
+  "expires_at": "<timestamp>",
+  "content_type": "application/pdf",
+  "byte_count": 245760
+}
+```
+
+The URL permits a GET for **15 minutes**. Preview and offline download share this endpoint. Save the file ID, not the signed URL; request a new URL when retrying after expiry. Responses use `Cache-Control: no-store`.
+
+Preview caching, download progress, the offline file index, and removing local copies belong to the iOS client. Removing a download does not delete the remote file. Remote deletion is not part of the MVP.
+
+### Errors
+
+API errors include an `X-Request-ID` header and this body:
+
+```json
+{
+  "error": {
+    "code": "file_too_large",
+    "message": "The maximum file size is 20 MB.",
+    "retryable": false
+  },
+  "request_id": "<uuid>"
+}
+```
+
+| Status | Codes or meaning |
+| --- | --- |
+| 400 | `invalid_request`, `invalid_name`, `invalid_cursor` |
+| 401 | `unauthenticated` — missing or invalid session |
+| 403 | `forbidden` — valid user outside the configured demo account |
+| 404 | `not_found` — unavailable resource or unmatched route/method |
+| 409 | `idempotency_conflict`, `upload_conflict`, `upload_incomplete`, `already_completed`, `upload_cancelled`, `upload_expired` |
+| 413 | `file_too_large`, `request_too_large` |
+| 415 | `unsupported_type` — unsupported MIME or expected JSON content type |
+| 422 | `upload_validation_failed` |
+| 429 | `rate_limited`, with `Retry-After` |
+| 500 | `internal_error` |
+| 503 | `temporarily_unavailable` |
+
+Resources outside the caller's ownership return 404. Recover the session once after a 401; use bounded backoff for transient failures. Gateway responses and direct Storage errors may differ from this JSON envelope. The MVP does not implement a custom per-user upload quota; 429 reflects upstream throttling.
+
+## Try the API
+
+Set `FILEY_ACCESS_TOKEN` to a current demo-user access token and `SUPABASE_ANON_KEY` to the project publishable/local anon key. Do not use the service-role key. These examples need `curl` and `uuidgen`:
+
+```sh
+FILEY_API=http://127.0.0.1:56321/functions/v1/api/v1
+# Use port 56325 above for the local Deno fallback.
+
+curl --fail-with-body "$FILEY_API/items?limit=50" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $FILEY_ACCESS_TOKEN"
+
+curl --fail-with-body -X POST "$FILEY_API/folders" \
+  -H "apikey: $SUPABASE_ANON_KEY" \
+  -H "Authorization: Bearer $FILEY_ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: $(uuidgen)" \
+  -d '{"parent_id":null,"name":"Interview Notes"}'
+```
+
+Preserve the idempotency key when retrying a particular folder request; generating a new key creates another folder.
+
+## Cleanup and operations
+
+Install the hourly schedule after the cleanup function is running:
+
+```sh
+CLEANUP_API_URL=http://host.docker.internal:56321 \
+  deno run --env-file=.env.local --allow-env --allow-net scripts/configure-cleanup.ts
+```
+
+Use port **56325** for the Deno fallback. On hosted Supabase, omit `CLEANUP_API_URL` to use the project origin. The job is named `filey-cleanup`; its credential is stored in Vault as `filey_cleanup_secret`. The cleanup function accepts only POST with `Authorization: Bearer <CLEANUP_SECRET>` and is not a client endpoint.
+
+Pending uploads expire after **24 hours without activity**. Cleanup waits until issued upload capabilities expire, plus a **15-minute grace period**. Before signing, issuance reserves a conservative three-hour window to cover a successful Storage call whose response is lost; the returned target reports its actual provider expiry.
+
+Cancellation does not revoke an already issued signed URL. Terminal database records remain as tombstones, and cleanup periodically rechecks them to remove late writes. It deletes bytes through the Storage API and never transitions cancelled or expired files back to ready. Failed removals remain eligible for retry.
+
+Inspect `cron.job_run_details`, `net._http_response`, and Edge Function logs. A successful cron statement means the HTTP request was queued; inspect the HTTP result too. API logs contain request IDs, route, method, status, and duration, without credentials, signed URLs, or file contents.
+
+### Reset the demo
+
+Stop client traffic first. Reset removes the demo's remote files, folders, and idempotency records, while preserving its Auth account. It refuses while upload capabilities may still be active and requires the exact target host:
+
+```sh
+deno task reset --confirm-project 127.0.0.1:56321
+deno task seed
+```
+
+## Run the backend tests
+
+```sh
+deno task check
+deno task test
+deno task test:integration
+deno fmt --check deno.json scripts supabase/functions supabase/tests/*.ts
+deno lint scripts supabase/functions supabase/tests
+
+docker exec -i supabase_db_Filey psql -U postgres -d postgres \
+  -v ON_ERROR_STOP=1 < supabase/tests/database.sql
+```
+
+Integration tests require the configured demo account and a running local backend. They reject non-local targets, create isolated fixtures, and remove those fixtures afterward. SQL assertions run inside a transaction and roll back.
+
+Local verification passed **nine unit tests**, **nine integration scenarios**, database assertions, type checking, and lint. Scenarios cover authentication, permission bypass attempts, duplicate-name pagination, idempotency, signed uploads without overwrite, completion recovery, validation, cancellation races, and late-upload cleanup. Repeated seeding succeeded, and a cleanup invocation from Postgres returned HTTP 200. Handler integration used the Deno fallback; hosted Edge Runtime and iOS device integration have not been verified.
+
+## Deploy the backend
+
+Use a dedicated Supabase development project. Disable public signup in its Auth settings; local config does not automatically update hosted Auth settings.
+
+```sh
+supabase login
+supabase link --project-ref YOUR_PROJECT_REF
+supabase db push
+```
+
+Prepare a private deployment-tooling env file with that project's URL and keys plus the demo credentials. Provision the demo account with `scripts/seed-demo.ts --account`, and record its UUID.
+
+Prepare a separate private Edge Function secrets file containing only `DEMO_USER_ID`, `CLEANUP_SECRET`, and `PUBLIC_SUPABASE_URL` for the hosted project. Supabase supplies its reserved URL and key variables inside the functions; do not upload local `SUPABASE_*` values or the local `FUNCTIONS_ORIGIN` override.
+
+```sh
+supabase secrets set --env-file path/to/hosted-function-secrets.env
+supabase functions deploy api
+supabase functions deploy cleanup-uploads
+```
+
+Apply migrations before deploying. With the hosted tooling env file, seed through the API and configure the cleanup schedule:
+
+```sh
+deno run --env-file=path/to/hosted-tooling.env --allow-env --allow-net scripts/seed-demo.ts
+deno run --env-file=path/to/hosted-tooling.env --allow-env --allow-net scripts/configure-cleanup.ts
+```
+
+Verify demo sign-in, upload and preview/download of a photo and PDF, and the cleanup HTTP result. Automated integration tests intentionally accept local targets only.
+
+## MVP boundaries
+
+The backend supports one shared account, nested folders, folder creation, photo/PDF uploads, and signed downloads. Sharing, multiple-user UI, rename/move, remote deletion, search, batch import, resumable uploads, and offline synchronization are outside this version. Offline access and transfer progress remain client responsibilities.
