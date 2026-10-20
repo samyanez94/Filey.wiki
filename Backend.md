@@ -353,9 +353,25 @@ supabase link --project-ref YOUR_PROJECT_REF
 supabase db push
 ```
 
-Prepare a private deployment-tooling env file with that project's URL, server key, shared `FILEY_API_KEY`, and operator-only `DEMO_EMAIL`. Provision the owner record with `scripts/seed-demo.ts --account`, and record its UUID.
+The Git-ignored `.env.hosted` is for operator tooling, not the iOS app. Keep these variables:
 
-Prepare a separate private Edge Function secrets file containing only `DEMO_USER_ID`, `FILEY_API_KEY`, `CLEANUP_SECRET`, and `PUBLIC_SUPABASE_URL` for the hosted project. Supabase supplies its reserved URL and key variables inside the functions; do not upload local `SUPABASE_*` values or the local `FUNCTIONS_ORIGIN` override.
+| Variable | Purpose |
+| --- | --- |
+| `SUPABASE_URL` | Hosted project origin for scripts |
+| `SUPABASE_SERVICE_ROLE_KEY` | Server credential for provisioning, reset, and cleanup configuration |
+| `SUPABASE_DB_PASSWORD` | CLI database operations; explicitly load/export it when using the CLI |
+| `FILEY_API_KEY` | Shared-key application requests and seeding |
+| `DEMO_USER_ID` | Existing demo owner UUID, also used by reset tooling |
+| `CLEANUP_SECRET` | Configures the scheduled cleanup credential |
+| `DEMO_EMAIL` | Operator-only provisioning lookup; not used by ordinary API requests |
+
+`DEMO_PASSWORD` and `SUPABASE_ANON_KEY` are not needed by hosted tooling. `PUBLIC_SUPABASE_URL` is also omitted from `.env.hosted`: tooling uses `SUPABASE_URL` directly. The local `.env.local` still uses an anon/public key for integration permission checks and a public URL override for Docker networking.
+
+For a new project, provision the owner record with `scripts/seed-demo.ts --account`, and record its UUID. The script generates an unused random password; no demo password belongs in the client configuration.
+
+The iOS app needs only the application API base URL (`SUPABASE_URL` plus `/functions/v1/api/v1`) and the shared `FILEY_API_KEY`. Never bundle the operator env file with the app.
+
+Keep a separate private `.env.hosted-functions` file containing only `DEMO_USER_ID`, `FILEY_API_KEY`, `CLEANUP_SECRET`, and `PUBLIC_SUPABASE_URL` for the hosted project. `PUBLIC_SUPABASE_URL` remains explicitly configured in this function-secrets file for signed URLs, independently of the tooling file. Supabase supplies its reserved URL and key variables inside the functions; do not upload local `SUPABASE_*` values or the local `FUNCTIONS_ORIGIN` override.
 
 ```sh
 supabase secrets set --env-file path/to/hosted-function-secrets.env
