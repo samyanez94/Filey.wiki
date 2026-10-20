@@ -2,7 +2,7 @@
 
 Filey uses Supabase Auth, Postgres, private Storage, and Deno Edge Functions for a shared file-browser demo. Every installation signs in to one dedicated demo account. The API manages folders and file metadata; file bytes travel directly between the client and Storage through signed URLs.
 
-Run commands from the Filey repository root. The implementation has been verified locally. As of October 20, 2026, its backend files are in the local working tree and have not yet been committed or pushed to the application repository; these commands require that implementation. Hosted deployment and iOS integration remain outstanding.
+Run commands from the Filey repository root. The implementation has been verified locally. As of October 20, 2026, the backend implementation is committed locally as `045967e` but has not been pushed to the application repository; these commands require that implementation. Hosted deployment and iOS integration remain outstanding.
 
 ## Design and storage
 
@@ -21,7 +21,7 @@ A null `parent_id` represents the root. Parent relationships enforce matching ow
 
 Application tables have row-level security enabled. Authenticated users can read their own folders and ready files; direct client writes are revoked. The API uses the caller's identity for ordinary reads and server-only database functions for mutations. The private Storage bucket has no broad client read/write policies. Signed URLs grant access to individual objects.
 
-The source is organized under `supabase/functions/api`, `supabase/functions/_shared`, `supabase/functions/cleanup-uploads`, and `supabase/migrations`. The full HTTP schema is in `docs/openapi.yaml`; the design plan is in `docs/supabase-backend-plan.md`.
+The source is organized under `supabase/functions/api`, `supabase/functions/_shared`, `supabase/functions/cleanup-uploads`, and `supabase/migrations`. The full HTTP schema is in `docs/openapi.yaml`. This wiki is the backend setup and design reference.
 
 ## Authentication
 
@@ -183,7 +183,7 @@ Accepted MIME types are `image/jpeg`, `image/png`, `image/heic`, `image/heif`, a
 }
 ```
 
-The response includes `file_id`, `status`, expected metadata, and an `upload_target` when pending:
+The response includes `file_id`, `status`, expected metadata, and an `upload_target` when pending. If a previous transfer already stored the bytes, the server verifies and finalizes that object and returns `status: "ready"` with its `file` instead. Skip the byte-transfer step in that case; a size or MIME mismatch returns 422. A pending response includes this target:
 
 ```json
 {
@@ -211,7 +211,7 @@ Backend states are `pending`, `ready`, `cancelled`, and `expired`. Client progre
 
 | Situation | Behavior |
 | --- | --- |
-| Begin response is lost | Repeat PUT with the same file UUID and metadata |
+| Begin response or completion is lost | Repeat PUT with the same file UUID and metadata; existing bytes are verified and finalized without reuploading |
 | Same UUID, different metadata | **409 `upload_conflict`** |
 | Storage response is lost or says the object already exists | Attempt complete before uploading again |
 | Object is not available at completion | **409 `upload_incomplete`**, retryable |
@@ -309,7 +309,7 @@ Use port **56325** for the Deno fallback. On hosted Supabase, omit `CLEANUP_API_
 
 Pending uploads expire after **24 hours without activity**. Cleanup waits until issued upload capabilities expire, plus a **15-minute grace period**. Before signing, issuance reserves a conservative three-hour window to cover a successful Storage call whose response is lost; the returned target reports its actual provider expiry.
 
-Cancellation does not revoke an already issued signed URL. Terminal database records remain as tombstones, and cleanup periodically rechecks them to remove late writes. It deletes bytes through the Storage API and never transitions cancelled or expired files back to ready. Failed removals remain eligible for retry.
+Cancellation does not revoke an already issued signed URL. Terminal database records remain as tombstones, and cleanup periodically rechecks them to remove late writes. It deletes bytes through the Storage API and never transitions cancelled or expired files back to ready. Each cleanup batch atomically claims up to 100 entries with a 15-minute lease, so overlapping workers do not immediately select the same records. Failed removals become eligible after the lease; later batches can advance past them. Successful entries are rechecked after an hour.
 
 Inspect `cron.job_run_details`, `net._http_response`, and Edge Function logs. A successful cron statement means the HTTP request was queued; inspect the HTTP result too. API logs contain request IDs, route, method, status, and duration, without credentials, signed URLs, or file contents.
 
@@ -337,7 +337,7 @@ docker exec -i supabase_db_Filey psql -U postgres -d postgres \
 
 Integration tests require the configured demo account and a running local backend. They reject non-local targets, create isolated fixtures, and remove those fixtures afterward. SQL assertions run inside a transaction and roll back.
 
-Local verification passed **nine unit tests**, **nine integration scenarios**, database assertions, type checking, and lint. Scenarios cover authentication, permission bypass attempts, duplicate-name pagination, idempotency, signed uploads without overwrite, completion recovery, validation, cancellation races, and late-upload cleanup. Repeated seeding succeeded, and a cleanup invocation from Postgres returned HTTP 200. Handler integration used the Deno fallback; hosted Edge Runtime and iOS device integration have not been verified.
+Local verification passed **nine unit tests**, **ten integration scenarios**, database assertions, type checking, and lint. Scenarios cover authentication, permission bypass attempts, duplicate-name pagination, idempotency, signed uploads without overwrite, completion recovery (including begin retries after bytes arrived), validation, cancellation races, and late-upload cleanup. Database assertions also verify cleanup leases allow subsequent batches to progress. Repeated seeding succeeded, and a cleanup invocation from Postgres returned HTTP 200. Handler integration used the Deno fallback; hosted Edge Runtime and iOS device integration have not been verified.
 
 ## Deploy the backend
 
