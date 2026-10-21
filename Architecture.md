@@ -7,16 +7,16 @@ API calls, and Supabase Postgres and private Storage behind Edge Functions.
 
 ```mermaid
 flowchart TD
-    View["FolderView"] --> Model["FolderViewModel"]
-    Model --> Client["FileyClient + URLSession"]
-    Client --> API["api Edge Function"]
-    API --> DB["Postgres metadata and lifecycle"]
+    View["View"] --> Model["ViewModel"]
+    Model --> Client["FileyClient"]
+    Client --> API["Edge Function"]
+    API --> DB["Postgres DB"]
     API --> Signed["Signed Storage URLs"]
     Signed --> Client
-    Client --> Storage["Private Storage: upload bytes"]
-    Model --> Preview["PreviewDownloader: download bytes"]
+    Client --> Storage["Private Storage"]
+    Model --> Preview["PreviewDownloader"]
     Preview --> Storage
-    Preview --> QuickLook["Temporary file → Quick Look"]
+    Preview --> QuickLook
 ```
 
 `FileyApp` creates a client using `AppConfiguration`. `ContentView` owns a
